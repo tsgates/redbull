@@ -12,5 +12,8 @@ cask "redbull" do
 
   app "Redbull.app"
 
-  zap trash: "~/Library/Preferences/com.redbull.stayawake.plist"
+  zap trash: [
+    "~/Library/LaunchAgents/com.redbull.stayawake.login.plist",
+    "~/Library/Preferences/com.redbull.stayawake.plist",
+  ]
 end

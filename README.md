@@ -58,7 +58,8 @@ cargo run                # quick run (debug)
 - **Sensible presets** — 15 m, 1 / 2 / 3 / 6 / 12 h, or indefinitely.
 - **Live countdown** — the menu-bar bolt shows time remaining, fixed-width so it never jitters.
 - **Featherweight** — a ~300 KB native binary; ~0% CPU when idle.
-- **Zero config** — no account, no preferences, no login item.
+- **Zero config** — no account, nothing to set up. Tick **Start at login** in the popover if you want it running after every login; it is off by default.
+- **Update notice** — once a day Redbull asks GitHub whether a newer release exists and shows a link in the popover if so. Nothing is downloaded or installed for you.
 - **Open source** — built on `caffeinate`; read every line.
 
 ## Auto mode: stay awake while agents work

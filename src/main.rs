@@ -12,6 +12,7 @@
 // doing (activity.rs); the popover's list button opens it.
 
 use std::cell::RefCell;
+use std::io::Read;
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
@@ -37,13 +38,15 @@ const SECS: [u64; 7] = [0, 15 * 60, 60 * 60, 2 * 3600, 3 * 3600, 6 * 3600, 12 * 
 const STOPS: usize = 8; // Off, 15m, 1h, 2h, 3h, 6h, 12h, ∞
 
 const POPOVER_W: f64 = 296.0;
-const POPOVER_H: f64 = 116.0;
+const POPOVER_H: f64 = 154.0;
 
 // --- Agent auto-watch ---------------------------------------------------------
 // Detection lives in agents.rs; the monitor samples it every few seconds.
 mod activity;
 mod agents;
 mod json;
+mod login;
+mod update;
 
 /// Seconds between agent scans (each costs two `ps` calls plus a few stats).
 const SCAN_SECS: u64 = 5;
@@ -61,6 +64,11 @@ struct AppState {
     detector: agents::Detector,
     tracker: activity::Tracker,
     last_scan: Option<Instant>,
+    // Start at login + daily update check (login.rs, update.rs).
+    login: bool,
+    update_job: Option<Child>,
+    last_check: Option<Instant>,
+    latest: Option<String>, // a newer release, once one is seen
 }
 
 impl Default for AppState {
@@ -75,6 +83,10 @@ impl Default for AppState {
             detector: agents::Detector::new(agents::Env::from_process()),
             tracker: activity::Tracker::new(),
             last_scan: None,
+            login: login::enabled(),
+            update_job: None,
+            last_check: None,
+            latest: None,
         }
     }
 }
@@ -127,6 +139,7 @@ define_class!(
                 }
             }
             self.monitor();
+            self.check_update();
             self.refresh();
         }
     }
@@ -147,6 +160,10 @@ define_class!(
                     self.set_auto(false);
                 } else if cmd == "activity" {
                     self.open_activity();
+                } else if cmd == "login:1" || cmd == "login:0" {
+                    self.set_login(cmd == "login:1");
+                } else if cmd == "update" {
+                    let _ = Command::new("/usr/bin/open").arg(update::RELEASES).spawn();
                 } else if cmd == "activity:close" {
                     self.ivars().window.orderOut(None);
                 } else if let Some(n) = cmd.strip_prefix("set:") {
@@ -261,6 +278,39 @@ impl Controller {
         }
     }
 
+    /// Switch "start at login" on or off; the popover shows what took effect.
+    fn set_login(&self, on: bool) {
+        if let Err(e) = login::set(on) {
+            eprintln!("redbull: start at login: {e}");
+        }
+        self.ivars().state.borrow_mut().login = login::enabled();
+        self.refresh();
+    }
+
+    /// Daily update check: start the request when one is due, and pick up its
+    /// answer on a later tick (never blocks the UI).
+    fn check_update(&self) {
+        let mut st = self.ivars().state.borrow_mut();
+        let st = &mut *st;
+        if let Some(job) = st.update_job.as_mut() {
+            if let Ok(Some(_)) = job.try_wait() {
+                let mut out = String::new();
+                if let Some(mut pipe) = job.stdout.take() {
+                    let _ = pipe.read_to_string(&mut out);
+                }
+                st.update_job = None;
+                if let Some(v) = update::parse(&out) {
+                    if update::newer(&v, env!("CARGO_PKG_VERSION")) {
+                        st.latest = Some(v);
+                    }
+                }
+            }
+        } else if st.last_check.is_none_or(|t| t.elapsed().as_secs() >= update::EVERY_SECS) {
+            st.last_check = Some(Instant::now());
+            st.update_job = update::spawn();
+        }
+    }
+
     fn quit_now(&self) {
         {
             let mut st = self.ivars().state.borrow_mut();
@@ -306,8 +356,10 @@ impl Controller {
         // Fallback text when nothing is working (active shows count + icon).
         let auto_text = if st.present { "idle" } else { "watching" };
         let js = format!(
-            "window.redbullSet&&redbullSet({},{:?});window.redbullAuto&&redbullAuto({},{},{},{:?})",
-            st.index, time_str, st.auto as u8, active as u8, n, auto_text
+            "window.redbullSet&&redbullSet({},{:?});window.redbullAuto&&redbullAuto({},{},{},{:?});\
+             window.redbullMeta&&redbullMeta({},{:?})",
+            st.index, time_str, st.auto as u8, active as u8, n, auto_text,
+            st.login as u8, st.latest.as_deref().unwrap_or("")
         );
         unsafe {
             iv.webview
@@ -335,6 +387,7 @@ fn main() {
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
 
+    login::repair();
     let controller = build_controller(mtm);
     controller.refresh();
     // Debug builds: `REDBULL_ACTIVITY=1 cargo run` opens the activity window.
@@ -670,6 +723,11 @@ html,body{background:#26262b;color:#f2f2f4;font-family:-apple-system,BlinkMacSys
 .thumb{position:absolute;top:5px;width:18px;height:18px;margin-left:-9px;background:#fff;border-radius:50%;box-shadow:0 1px 3px rgba(0,0,0,.5)}
 .range{position:absolute;top:3px;left:-9px;width:calc(100% + 18px);height:22px;margin:0;opacity:0;cursor:pointer}
 .labels{display:flex;justify-content:space-between;margin:7px 2px 0;font-size:10px;color:#8e8e93}
+.foot{display:flex;align-items:center;justify-content:space-between;height:18px;margin-top:10px;padding-top:9px;box-sizing:content-box;border-top:1px solid rgba(255,255,255,.09);font-size:11px;color:#a9a9ad}
+.foot label{display:flex;align-items:center;gap:6px;cursor:pointer}
+.foot input{margin:0;accent-color:#E24B4A}
+.upd{display:none;border:none;background:transparent;padding:0;font:inherit;font-weight:600;color:#ff7a78;cursor:pointer}
+.upd:hover{color:#fff}
 </style></head><body><div class="wrap">
 <div class="head">
 <span class="logo"><svg width="13" height="13" viewBox="0 0 24 24"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" fill="#fff"/></svg></span>
@@ -687,6 +745,10 @@ html,body{background:#26262b;color:#f2f2f4;font-family:-apple-system,BlinkMacSys
 <input class="range" id="rng" type="range" min="0" max="7" step="1" value="0">
 </div>
 <div class="labels" id="labels"></div>
+<div class="foot">
+<label title="Open Redbull when you log in"><input type="checkbox" id="login">Start at login</label>
+<button class="upd" id="upd" title="Open the download page" onclick="post('update')"></button>
+</div>
 </div><script>
 var LAB=["Off","15m","1h","2h","3h","6h","12h","∞"];
 var BOLT_ICON='<svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor" style="vertical-align:-1px"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>';
@@ -706,6 +768,12 @@ window.redbullAuto=function(on,awake,count,text){
     if(awake&&count>0){pill.innerHTML=count+' '+AGENT_ICON;pill.className='pill';}
     else{pill.textContent=text;pill.className='pill off';}
   }
+};
+var loginBox=document.getElementById('login'),upd=document.getElementById('upd');
+loginBox.addEventListener('change',function(){post('login:'+(loginBox.checked?1:0));});
+window.redbullMeta=function(login,latest){
+  loginBox.checked=!!login;
+  upd.textContent=latest?('v'+latest+' available \u2197'):'';upd.style.display=latest?'block':'none';
 };
 paint(0);
 </script></body></html>"##;
