@@ -204,7 +204,10 @@ fn pi_transcript_is_found_by_its_cwd_header() {
     write(&home.join(".omp/agent/sessions/-y/1_b.jsonl"), &format!("{{\"type\":\"session\",\"cwd\":\"/y\"}}\n{call}"));
     let mut d = Detector::new(env.clone());
     let mut t = Tracker::new();
-    let procs = table(&[(500, proc(1, 1000, "pi", "pi")), (501, proc(1, 1000, "omp", "omp"))]);
+    // Pids no real process can have (macOS stops at 99998): the tracker asks
+    // `lsof` for each session's cwd, and a real process's would not match.
+    let procs =
+        table(&[(1_000_500, proc(1, 1000, "pi", "pi")), (1_000_501, proc(1, 1000, "omp", "omp"))]);
     scan(&mut d, &mut t, &env, &procs, true);
     let got: Vec<_> = t.events().iter().map(|e| (e.agent, e.text.clone())).collect();
     assert_eq!(got.len(), 2, "{got:?}");
