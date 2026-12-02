@@ -113,6 +113,7 @@ struct Track {
     tail: Option<Tail>,
     lookups: u32,
     files: Vec<FileUse>,
+    seen: HashSet<String>, // Gemini: message and tool-call ids already shown
 }
 
 impl Track {
@@ -161,6 +162,11 @@ pub struct Tracker {
 impl Tracker {
     pub fn new() -> Tracker {
         Tracker::default()
+    }
+
+    /// A session's working directory, once the activity window has found it.
+    pub fn cwd(&self, pid: i32) -> Option<&Path> {
+        self.tracks.get(&pid)?.cwd.as_deref()
     }
 
     #[cfg(test)]
@@ -289,7 +295,10 @@ impl Tracker {
             let mut evs: Vec<(u64, Kind, String)> = Vec::new();
             let mut files: Vec<(u64, Access, String)> = Vec::new();
             for line in tail.read_new() {
-                if let Some(doc) = json::parse(&line) {
+                let Some(doc) = json::parse(&line) else { continue };
+                if v.agent == "gemini" {
+                    parse_gemini(&doc, now, &mut t.seen, &mut evs, &mut files);
+                } else {
                     parse_line(format_of(v.agent), &doc, now, &mut evs, &mut files);
                 }
             }
@@ -541,6 +550,24 @@ fn locate(env: &Env, v: &Verdict, t: &Track, claimed: &HashSet<PathBuf>) -> Opti
                 .map(|d| d.join("events.jsonl"))
                 .filter(|p| p.is_file())
         }
+        // tmp/<project>/chats/session-*.jsonl; `.project_root` beside `chats`
+        // names the directory the project folder belongs to.
+        "gemini" => {
+            let since = agents::started(SystemTime::now(), v.age) - Duration::from_secs(5);
+            let mut files = Vec::new();
+            for dir in subdirs(&dir_of(env, "GEMINI_CLI_HOME", ".gemini").join("tmp")) {
+                let root = std::fs::read_to_string(dir.join(".project_root")).ok();
+                let other = match (&t.cwd, &root) {
+                    (Some(mine), Some(root)) => Path::new(root.trim()) != mine.as_path(),
+                    _ => false,
+                };
+                if !other {
+                    rollouts(&dir.join("chats"), 1, since, &mut files);
+                }
+            }
+            files.sort_by_key(|(_, m)| std::cmp::Reverse(*m));
+            files.into_iter().map(|(p, _)| p).find(|p| !claimed.contains(p))
+        }
         // Dated or per-project JSONL files whose first line names the cwd.
         _ => {
             let (env_var, home, depth) = dated_store(v.agent)?;
@@ -697,6 +724,63 @@ fn file_uses(name: &str, input: &Value, raw: Option<&str>, out: &mut Vec<(Access
 fn prompt_text(s: &str) -> Option<String> {
     let s = s.trim();
     (!s.is_empty() && !s.starts_with('<')).then(|| clean(s, TEXT_MAX))
+}
+
+/// The text of a Gemini `content` value: a string, a part, or a list of them.
+fn part_text(v: &Value) -> String {
+    match v {
+        Value::Str(s) => s.clone(),
+        Value::Arr(a) => a.iter().map(part_text).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n"),
+        other => other.get("text").str().unwrap_or("").to_string(),
+    }
+}
+
+/// One line of a Gemini CLI session file: a message record
+/// (`{"id","timestamp","type":"user"|"gemini","content","toolCalls":[…]}`);
+/// metadata and `$set` / `$patch` / `$rewindTo` records are skipped. Gemini
+/// appends a message again each time it gains tool calls, so `seen` (message
+/// and tool-call ids) keeps every event to one appearance.
+pub fn parse_gemini(
+    doc: &Value,
+    now: u64,
+    seen: &mut HashSet<String>,
+    out: &mut Vec<(u64, Kind, String)>,
+    files: &mut Vec<(u64, Access, String)>,
+) {
+    let at = doc.get("timestamp").str().and_then(iso_secs).unwrap_or(now);
+    let id = doc.get("id").str().unwrap_or("");
+    let mut first = |key: String| key.len() <= 2 || seen.insert(key); // no id: can't tell
+    let text = part_text(doc.get("content"));
+    match doc.get("type").str() {
+        Some("user") => {
+            if let Some(p) = prompt_text(&text) {
+                if first(format!("m:{id}")) {
+                    out.push((at, Kind::Prompt, p));
+                }
+            }
+        }
+        Some("gemini") => {
+            let reply = clean(&text, TEXT_MAX);
+            if !reply.is_empty() && first(format!("m:{id}")) {
+                out.push((at, Kind::Reply, reply));
+            }
+            for call in doc.get("toolCalls").arr() {
+                if !first(format!("t:{}", call.get("id").str().unwrap_or(""))) {
+                    continue;
+                }
+                let name = call.get("name").str().unwrap_or("tool");
+                let at = call.get("timestamp").str().and_then(iso_secs).unwrap_or(at);
+                let mut uses = Vec::new();
+                file_uses(name, call.get("args"), None, &mut uses);
+                files.extend(uses.into_iter().map(|(a, p)| (at, a, p)));
+                out.push((at, Kind::Tool, tool_text(name, call.get("args"))));
+            }
+        }
+        _ => {}
+    }
+    if seen.len() > 8192 {
+        seen.clear(); // a very long session: start over rather than grow
+    }
 }
 
 /// Turn one transcript line (in dialect `agent`, see `format_of`) into feed
