@@ -49,6 +49,7 @@ cd redbull
 cargo run                # quick run (debug)
 ./package.sh             # build Redbull.app (native, stable Rust)
 ./release.sh             # size-optimized arm64 + x86_64 .dmg/.zip (nightly)
+./publish.sh X.Y.Z       # maintainer: bump, build, notarize, release, update the tap
 ```
 
 ## Features
