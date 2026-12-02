@@ -6,7 +6,7 @@
 
 **A tiny macOS menu-bar app that keeps your Mac awake.**
 
-One slider — from 15 minutes to forever. No windows, no fuss.
+One slider — from 15 minutes to forever. No fuss.
 
 [![Latest release](https://img.shields.io/github/v/release/tsgates/redbull?color=E24B4A)](https://github.com/tsgates/redbull/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/tsgates/redbull/total?color=E24B4A)](https://github.com/tsgates/redbull/releases)
@@ -22,7 +22,7 @@ One slider — from 15 minutes to forever. No windows, no fuss.
 
 Redbull lives in your menu bar as a lightning bolt. Click it, drag the slider to a
 duration, and your Mac stays awake until the timer runs out. It's a clean front-end
-for the system `caffeinate` tool — **~100 KB**, native Rust + AppKit, **~0% idle CPU**,
+for the system `caffeinate` tool — **~300 KB**, native Rust + AppKit, **~0% idle CPU**,
 no daemon, no login, no Electron.
 
 ## Install
@@ -57,7 +57,7 @@ cargo run                # quick run (debug)
 - **One slider** — drag from `Off` to `∞`. The whole control is a single tick slider.
 - **Sensible presets** — 15 m, 1 / 2 / 3 / 6 / 12 h, or indefinitely.
 - **Live countdown** — the menu-bar bolt shows time remaining, fixed-width so it never jitters.
-- **Featherweight** — a ~100 KB native binary; ~0% CPU when idle.
+- **Featherweight** — a ~300 KB native binary; ~0% CPU when idle.
 - **Zero config** — no account, no preferences, no login item.
 - **Open source** — built on `caffeinate`; read every line.
 
