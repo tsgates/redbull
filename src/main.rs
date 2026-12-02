@@ -518,7 +518,7 @@ fn dump_activity(gap_secs: f64) {
 ///   ≥ 1h → whole hours; 10–59m → nearest 5 min; < 10m → every minute.
 fn remaining_label(until: Instant) -> String {
     let secs = until.saturating_duration_since(Instant::now()).as_secs();
-    let m = ((secs + 59) / 60).max(1);
+    let m = secs.div_ceil(60).max(1);
     if m >= 60 {
         format!("{}h", m / 60)
     } else if m >= 10 {
