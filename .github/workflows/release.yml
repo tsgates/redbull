@@ -4,7 +4,7 @@ name: Release
 # workflow artifacts. Releases are NOT published from here: CI has no Developer
 # ID certificate, so its builds are only ad-hoc signed. Publish releases from a
 # machine with the certificate and a notarytool profile (see release.sh):
-#     ./release.sh && gh release create vX.Y.Z dist/* --generate-notes
+#     ./publish.sh X.Y.Z [notes.md]
 on:
   push:
     tags: ["v*"]
@@ -19,7 +19,7 @@ env:
 
 jobs:
   release:
-    runs-on: macos-14 # Apple Silicon runner
+    runs-on: macos-latest # Apple Silicon runner
     steps:
       - uses: actions/checkout@v5
 

@@ -38,6 +38,18 @@ AGENTS = {
     "kilo":     ("@kilocode/cli", "kilo", ".local/share/kilo/kilo.db-wal"),
     "cline":    ("cline", "cline", ".cline/data/sessions/s1/s1.messages.json"),
     "continue": ("@continuedev/cli", "cn", ".continue/sessions/x.json"),
+    # Added in 0.2.6 from docs/source. Pi and DeepSeek Harness name the session
+    # dir after the project, wrapped in dashes.
+    "dsh":      ("@deepseek-ai/dsh", "dsh", ".dsh/sessions/-{cwd}-/s1/session.v4.jsonl.zstd"),
+    "pi":       ("@earendil-works/pi-coding-agent", "pi", ".pi/agent/sessions/-{cwd}-/2026-11-01T10-00-00-000Z_ab.jsonl"),
+    "omp":      ("@oh-my-pi/pi-coding-agent", "omp", ".omp/agent/sessions/-proj/2026-11-01_ab.jsonl"),
+    "grok":     ("@xai-official/grok", "grok", ".grok/sessions/proj/0193-aa/updates.jsonl"),
+    "mimo":     ("@mimo-ai/cli", "mimo", ".local/share/mimocode/mimocode.db-wal"),
+    "kimi":     ("@moonshot-ai/kimi-code", "kimi", ".kimi-code/sessions/wd_proj_0123456789ab/s1/agents/main/wire.jsonl"),
+    "junie":    ("@jetbrains/junie", "junie", ".junie/sessions/session-261101-100000-ab12/events.jsonl"),
+    "letta":    ("@letta-ai/letta-code", "letta", ".letta/transcripts/agent-1/conv-1/transcript.jsonl"),
+    "command-code": ("command-code", "command-code", ".commandcode/projects/proj/s1.jsonl"),
+    "reasonix": ("reasonix", "reasonix", ".reasonix/sessions/20261101-100000.1-m.events.jsonl"),
     # not on npm: from PATH, or --bin aider=… / --bin goose=…
     "aider":    (None, "aider", "CWD/.aider.chat.history.md"),
     "goose":    (None, "goose", ".local/share/goose/sessions/sessions.db-wal"),
@@ -216,7 +228,7 @@ def main():
         shutil.rmtree(home, ignore_errors=True)
 
     failed = 0
-    print(f"\n{'agent':<10} {'recognized':<11} {'idle':<6} {'store':<6} {'tty':<6}")
+    print(f"\n{'agent':<13} {'recognized':<11} {'idle':<6} {'store':<6} {'tty':<6}")
     for name, r in results.items():
         cells = []
         for k in ("recognized", "idle", "store", "tty"):
@@ -228,7 +240,7 @@ def main():
             else:
                 cells.append("FAIL")
                 failed += 1
-        print(f"{name:<10} {cells[0]:<11} {cells[1]:<6} {cells[2]:<6} {cells[3]:<6}")
+        print(f"{name:<13} {cells[0]:<11} {cells[1]:<6} {cells[2]:<6} {cells[3]:<6}")
         for k, v in r.items():
             if v is not True:
                 print(f"    {k}: {v}")

@@ -6,7 +6,7 @@
 
 **A tiny macOS menu-bar app that keeps your Mac awake.**
 
-One slider — from 15 minutes to forever. No windows, no fuss.
+One slider — from 15 minutes to forever. No fuss.
 
 [![Latest release](https://img.shields.io/github/v/release/tsgates/redbull?color=E24B4A)](https://github.com/tsgates/redbull/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/tsgates/redbull/total?color=E24B4A)](https://github.com/tsgates/redbull/releases)
@@ -22,7 +22,7 @@ One slider — from 15 minutes to forever. No windows, no fuss.
 
 Redbull lives in your menu bar as a lightning bolt. Click it, drag the slider to a
 duration, and your Mac stays awake until the timer runs out. It's a clean front-end
-for the system `caffeinate` tool — **~100 KB**, native Rust + AppKit, **~0% idle CPU**,
+for the system `caffeinate` tool — **~300 KB**, native Rust + AppKit, **~0% idle CPU**,
 no daemon, no login, no Electron.
 
 ## Install
@@ -49,6 +49,7 @@ cd redbull
 cargo run                # quick run (debug)
 ./package.sh             # build Redbull.app (native, stable Rust)
 ./release.sh             # size-optimized arm64 + x86_64 .dmg/.zip (nightly)
+./publish.sh X.Y.Z       # maintainer: bump, build, notarize, release, update the tap
 ```
 
 ## Features
@@ -56,8 +57,9 @@ cargo run                # quick run (debug)
 - **One slider** — drag from `Off` to `∞`. The whole control is a single tick slider.
 - **Sensible presets** — 15 m, 1 / 2 / 3 / 6 / 12 h, or indefinitely.
 - **Live countdown** — the menu-bar bolt shows time remaining, fixed-width so it never jitters.
-- **Featherweight** — a ~100 KB native binary; ~0% CPU when idle.
-- **Zero config** — no account, no preferences, no login item.
+- **Featherweight** — a ~300 KB native binary; ~0% CPU when idle.
+- **Zero config** — no account, nothing to set up. Tick **Start at login** in the popover if you want it running after every login; it is off by default.
+- **Update notice** — once a day Redbull asks GitHub whether a newer release exists and shows a link in the popover if so. Nothing is downloaded or installed for you.
 - **Open source** — built on `caffeinate`; read every line.
 
 ## Auto mode: stay awake while agents work
