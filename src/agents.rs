@@ -912,6 +912,8 @@ pub struct Detector {
     last_active: HashMap<i32, Instant>, // root pid -> last working signal
     last_any: Option<Instant>,
     seen: HashMap<PathBuf, (SystemTime, bool)>, // session -> (mtime, counted)
+    /// Seconds to stay awake after the last working signal.
+    pub grace: u64,
 }
 
 impl Detector {
@@ -924,6 +926,7 @@ impl Detector {
             last_active: HashMap::new(),
             last_any: None,
             seen: HashMap::new(),
+            grace: GRACE_SECS,
         }
     }
 
@@ -1106,7 +1109,7 @@ impl Detector {
     /// Whether to hold the wake assertion: something is working, or was within
     /// the grace period.
     pub fn keep_awake(&self) -> bool {
-        self.last_any.is_some_and(|t| t.elapsed().as_secs() < GRACE_SECS)
+        self.last_any.is_some_and(|t| t.elapsed().as_secs() < self.grace)
     }
 
     pub fn reset(&mut self) {

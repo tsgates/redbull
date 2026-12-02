@@ -59,14 +59,28 @@ cargo run                # quick run (debug)
 - **Live countdown** — the menu-bar bolt shows time remaining, fixed-width so it never jitters.
 - **Featherweight** — a ~300 KB native binary; ~0% CPU when idle.
 - **Zero config** — no account, nothing to set up. Tick **Start at login** in the popover if you want it running after every login; it is off by default.
-- **Update notice** — once a day Redbull asks GitHub whether a newer release exists and shows a link in the popover if so. Nothing is downloaded or installed for you.
+- **Picks up where it left off** — Auto mode, a running timer (with the time it has left) and your options come back after a relaunch or reboot. Quitting with × ends a timer.
+- **Display on or off** — untick **Keep display on** to keep the Mac awake while the screen sleeps, for long unattended runs.
+- **Battery guard** — tick **Pause under 20% battery** and Redbull lets the Mac sleep when it is unplugged and running low, then resumes once it is plugged in.
+- **Awake until** — pick a time of day under **Settings** instead of a slider stop.
+- **Global hotkey** — optional ⌃⌥⌘R switches Redbull off and back on from anywhere (no Accessibility permission needed).
+
+The options live under **Settings** at the bottom of the popover.
+- **Update notice** — once a day Redbull asks GitHub whether a newer release exists and shows a link in the popover if so. Nothing is downloaded or installed for you. Untick **Check for updates** under **Settings** to switch it off.
 - **Open source** — built on `caffeinate`; read every line.
 
 ## Auto mode: stay awake while agents work
 
 Click the pulse button and Redbull watches your coding agents instead of a timer:
 the Mac stays awake while any agent session is working, and for 5 minutes after
-the last one goes idle. Each session is counted separately.
+the last one goes idle (1 minute to 1 hour, under **Settings**). Each session is
+counted separately, and the menu bar shows how many are working.
+
+Tick **Notify when agents finish** to get a notification when a session stops
+after working for a minute or more. Notifications are posted through
+`osascript`, so macOS lists them under Script Editor. With it on, Redbull also
+tells you when the Mac slept because the lid was closed: no app can prevent
+that unless the Mac is plugged in with an external display.
 
 Recognized agents: **Claude Code**, **Codex**, **GitHub Copilot CLI**,
 **Gemini CLI**, **opencode**, **Cursor CLI**, **Aider**, **Goose**, **Amp**,
@@ -95,7 +109,7 @@ Click the list button in the popover to open the **Agent activity** window: ever
 running agent session, whether it's working (and why), its project, the commands
 it's running right now, and a live feed of what it has been up to.
 
-- **Claude Code**, **Codex**, **Copilot CLI**, **Open Interpreter**, **Pi**,
+- **Claude Code**, **Codex**, **Copilot CLI**, **Gemini CLI**, **Open Interpreter**, **Pi**,
   **oh-my-pi** and **Prime Agent** — prompts, tool calls and replies, read from
   the session's own transcript.
 - **Every other agent** — when it starts and stops working, and the commands it

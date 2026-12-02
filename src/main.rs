@@ -3,7 +3,7 @@
 // Clicking the menu-bar bolt opens a popover whose UI is an embedded WKWebView
 // rendering a styled slider: drag left to "Off", right to "∞", with stops at
 // 15m / 1h / 2h / 3h / 6h / 12h. Under the hood it runs the system `caffeinate`
-// tool (caffeinate -d -i [-t N]).
+// tool (caffeinate -i [-d]); timers are counted here, not by caffeinate.
 //
 // JS -> Rust: the web view posts "set:<index>" / "quit" via a script message
 // handler. Rust -> JS: refresh() pushes the live countdown via evaluateJavaScript.
@@ -14,7 +14,7 @@
 use std::cell::RefCell;
 use std::io::Read;
 use std::process::{Child, Command};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
@@ -38,25 +38,44 @@ const SECS: [u64; 7] = [0, 15 * 60, 60 * 60, 2 * 3600, 3 * 3600, 6 * 3600, 12 * 
 const STOPS: usize = 8; // Off, 15m, 1h, 2h, 3h, 6h, 12h, ∞
 
 const POPOVER_W: f64 = 296.0;
-const POPOVER_H: f64 = 154.0;
+const POPOVER_H: f64 = 154.0; // settings closed; the page reports its real height
 
 // --- Agent auto-watch ---------------------------------------------------------
 // Detection lives in agents.rs; the monitor samples it every few seconds.
 mod activity;
 mod agents;
 mod json;
+mod hotkey;
 mod login;
+mod notify;
+mod power;
+mod prefs;
 mod update;
 
 /// Seconds between agent scans (each costs two `ps` calls plus a few stats).
 const SCAN_SECS: u64 = 5;
 /// …and while the activity window is open, so it feels live.
 const WATCH_SECS: u64 = 2;
+/// Seconds between battery checks while "pause on low battery" is in use.
+const POWER_SECS: u64 = 30;
+/// A gap this long between two ticks means the Mac was asleep in between.
+const SLEEP_GAP_SECS: u64 = 30;
 
 struct AppState {
-    child: Option<Child>,
-    expiry: Option<Instant>,
+    child: Option<Child>,    // the running caffeinate, if any
+    expiry: Option<Instant>, // when a timed run ends
     index: usize,
+    // Saved settings (prefs.rs), and the battery pause they can ask for.
+    prefs: prefs::Prefs,
+    low: bool, // paused: on battery at or under prefs.battery percent
+    last_power: Option<Instant>,
+    keep: bool, // auto mode: agents are working (or within the grace period)
+    last: (bool, usize), // what the hotkey switches back on: (auto, slider stop)
+    // Notifications (notify.rs).
+    watch: notify::Watch,
+    jobs: Vec<Child>, // osascript runs to reap
+    last_tick: Option<SystemTime>,
+    sleep_job: Option<Child>, // "why did the Mac sleep?" lookup in flight
     // Auto-watch mode: keep awake while coding agents are working.
     auto: bool,
     working: usize, // agent sessions currently working
@@ -72,15 +91,30 @@ struct AppState {
 }
 
 impl Default for AppState {
+    /// Picks up where the last run left off: Auto mode, or the slider with
+    /// whatever time its timer still has.
     fn default() -> Self {
+        let prefs = prefs::load();
+        let (index, left) = if prefs.auto { (0, None) } else { prefs.resume(prefs::now()) };
+        let mut detector = agents::Detector::new(agents::Env::from_process());
+        detector.grace = prefs.grace;
         AppState {
             child: None,
-            expiry: None,
-            index: 0,
-            auto: false,
+            expiry: left.map(|s| Instant::now() + Duration::from_secs(s)),
+            index,
+            auto: prefs.auto,
+            prefs,
+            low: false,
+            last_power: None,
+            keep: false,
+            last: (false, 7),
+            watch: notify::Watch::default(),
+            jobs: Vec::new(),
+            last_tick: None,
+            sleep_job: None,
             working: 0,
             present: false,
-            detector: agents::Detector::new(agents::Env::from_process()),
+            detector,
             tracker: activity::Tracker::new(),
             last_scan: None,
             login: login::enabled(),
@@ -88,6 +122,85 @@ impl Default for AppState {
             last_check: None,
             latest: None,
         }
+    }
+}
+
+impl AppState {
+    /// Whether the current mode asks for the Mac to be awake right now.
+    fn wanted(&self) -> bool {
+        if self.auto {
+            self.keep
+        } else {
+            self.index != 0
+        }
+    }
+
+    /// Make caffeinate match: running exactly when awake is wanted and the
+    /// battery isn't low.
+    fn sync(&mut self) {
+        if !self.wanted() || self.low {
+            kill(&mut self.child);
+        } else if self.child.is_none() {
+            match caffeinate(self.prefs.display) {
+                Ok(c) => self.child = Some(c),
+                Err(e) => {
+                    eprintln!("redbull: failed to launch caffeinate: {e}");
+                    if !self.auto {
+                        self.index = 0;
+                        self.expiry = None;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Re-read the battery every POWER_SECS, but only while the option is on
+    /// and something wants the Mac awake.
+    fn check_power(&mut self) {
+        if self.prefs.battery == 0 || !(self.auto || self.index != 0) {
+            self.low = false;
+            self.last_power = None;
+            return;
+        }
+        if self.last_power.is_some_and(|t| t.elapsed().as_secs() < POWER_SECS) {
+            return;
+        }
+        self.last_power = Some(Instant::now());
+        self.low = power::read().is_some_and(|p| p.low(self.prefs.battery));
+    }
+
+    /// Notification housekeeping, once a tick: reap finished `osascript`
+    /// runs, and after the Mac slept while it was being kept awake, look up
+    /// why, so a lid-closed sleep can be explained.
+    fn check_sleep(&mut self) {
+        self.jobs.retain_mut(|c| matches!(c.try_wait(), Ok(None)));
+        let now = SystemTime::now();
+        let gap = self.last_tick.and_then(|t| now.duration_since(t).ok()).map_or(0, |d| d.as_secs());
+        self.last_tick = Some(now);
+        if gap >= SLEEP_GAP_SECS && self.prefs.notify && self.child.is_some() && self.sleep_job.is_none() {
+            self.sleep_job = notify::sleep_cause();
+        }
+        let Some(job) = self.sleep_job.as_mut() else { return };
+        if let Ok(Some(_)) = job.try_wait() {
+            let mut out = String::new();
+            if let Some(mut pipe) = job.stdout.take() {
+                let _ = pipe.read_to_string(&mut out);
+            }
+            self.sleep_job = None;
+            if notify::lid_closed(&out) {
+                self.jobs.extend(notify::send(notify::LID_TEXT));
+            }
+        }
+    }
+
+    /// Write the mode and settings to disk so a relaunch can restore them.
+    fn save(&mut self) {
+        self.prefs.auto = self.auto;
+        self.prefs.index = self.index;
+        self.prefs.until = self
+            .expiry
+            .map(|t| prefs::now() + t.saturating_duration_since(Instant::now()).as_secs());
+        prefs::save(&self.prefs);
     }
 }
 
@@ -99,6 +212,7 @@ struct Ivars {
     window: Retained<NSWindow>,    // agent activity
     actview: Retained<WKWebView>, // its content
     _vc: Retained<NSViewController>,
+    hotkey: RefCell<Option<hotkey::HotKey>>,
     mtm: MainThreadMarker,
 }
 
@@ -130,17 +244,40 @@ define_class!(
         fn tick(&self, _timer: Option<&AnyObject>) {
             {
                 let mut st = self.ivars().state.borrow_mut();
+                let st = &mut *st;
+                st.check_sleep();
                 if let Some(c) = st.child.as_mut() {
                     if matches!(c.try_wait(), Ok(Some(_))) {
-                        st.child = None;
-                        st.expiry = None;
-                        st.index = 0;
+                        st.child = None; // died on its own: sync() restarts it
                     }
                 }
+                if st.expiry.is_some_and(|t| t <= Instant::now()) {
+                    st.index = 0; // timer ran out
+                    st.expiry = None;
+                    st.save();
+                }
+                st.check_power();
+                st.sync();
             }
             self.monitor();
             self.check_update();
             self.refresh();
+            // Debug builds: `REDBULL_POPOVER=1 cargo run` opens the popover
+            // and, a moment later, its settings.
+            if cfg!(debug_assertions) && std::env::var_os("REDBULL_POPOVER").is_some() {
+                use std::sync::atomic::{AtomicU32, Ordering};
+                static TICKS: AtomicU32 = AtomicU32::new(0);
+                match TICKS.fetch_add(1, Ordering::Relaxed) {
+                    1 => {
+                        let _: () = unsafe { msg_send![self, togglePopover: None::<&AnyObject>] };
+                    }
+                    3 => {
+                        let js = ns("document.getElementById('more').click()");
+                        unsafe { self.ivars().webview.evaluateJavaScript_completionHandler(&js, None) };
+                    }
+                    _ => {}
+                }
+            }
         }
     }
 
@@ -162,6 +299,34 @@ define_class!(
                     self.open_activity();
                 } else if cmd == "login:1" || cmd == "login:0" {
                     self.set_login(cmd == "login:1");
+                } else if let Some(v) = cmd.strip_prefix("display:") {
+                    self.set_option(|p| p.display = v == "1");
+                } else if let Some(v) = cmd.strip_prefix("battery:") {
+                    self.set_option(|p| p.battery = if v == "1" { prefs::BATTERY_PCT } else { 0 });
+                } else if let Some(v) = cmd.strip_prefix("notify:") {
+                    self.set_option(|p| p.notify = v == "1");
+                } else if let Some(v) = cmd.strip_prefix("updates:") {
+                    self.set_option(|p| p.updates = v == "1");
+                } else if let Some(v) = cmd.strip_prefix("grace:") {
+                    if let Ok(mins) = v.parse::<u64>() {
+                        self.set_option(|p| p.grace = (mins * 60).clamp(60, 3600));
+                    }
+                } else if let Some(v) = cmd.strip_prefix("hotkey:") {
+                    let on = self.set_hotkey(v == "1");
+                    self.set_option(|p| p.hotkey = on);
+                } else if let Some(v) = cmd.strip_prefix("for:") {
+                    if let Ok(secs) = v.parse::<u64>() {
+                        self.apply_for(secs);
+                    }
+                } else if let Some(v) = cmd.strip_prefix("h:") {
+                    // The page's height changed (settings opened or closed).
+                    if let Ok(h) = v.parse::<f64>() {
+                        let size = NSSize::new(POPOVER_W, h.clamp(100.0, 420.0));
+                        self.ivars().popover.setContentSize(size);
+                        if cfg!(debug_assertions) {
+                            eprintln!("redbull: popover height {}", size.height);
+                        }
+                    }
                 } else if cmd == "update" {
                     let _ = Command::new("/usr/bin/open").arg(update::RELEASES).spawn();
                 } else if cmd == "activity:close" {
@@ -180,6 +345,45 @@ impl Controller {
     /// Apply a slider index: 0 = off, 7 = indefinite, else a timed run.
     /// Using the slider takes over from auto-watch mode.
     fn apply(&self, i: usize) {
+        self.run(i, (1..7).contains(&i).then(|| SECS[i]));
+    }
+
+    /// "Awake until": a timed run of any length (a minute to a day).
+    fn apply_for(&self, secs: u64) {
+        self.run(prefs::CUSTOM, Some(secs.clamp(60, 24 * 3600)));
+    }
+
+    /// The global hotkey: switch off whatever is on; pressed again, switch
+    /// the same thing back on (indefinitely awake if nothing was on before).
+    fn toggle(&self) {
+        let (auto, index, last) = {
+            let st = self.ivars().state.borrow();
+            (st.auto, st.index, st.last)
+        };
+        if auto || index != 0 {
+            self.ivars().state.borrow_mut().last = (auto, index.min(7));
+            if auto {
+                self.set_auto(false);
+            } else {
+                self.apply(0);
+            }
+        } else if last.0 {
+            self.set_auto(true);
+        } else {
+            self.apply(last.1);
+        }
+    }
+
+    /// Register or release the global hotkey; returns whether it is active.
+    fn set_hotkey(&self, on: bool) -> bool {
+        let mut slot = self.ivars().hotkey.borrow_mut();
+        let key = slot.get_or_insert_with(|| {
+            hotkey::HotKey::new(hotkey_pressed, self as *const Controller as *mut std::ffi::c_void)
+        });
+        key.set(on)
+    }
+
+    fn run(&self, i: usize, secs: Option<u64>) {
         {
             let mut st = self.ivars().state.borrow_mut();
             let st = &mut *st;
@@ -187,14 +391,15 @@ impl Controller {
                 st.detector.reset(); // (otherwise it only feeds the activity window)
             }
             st.auto = false;
+            st.keep = false;
             st.working = 0;
             st.present = false;
             st.index = i;
-            match i {
-                0 => stop(&mut st.child, &mut st.expiry),
-                7 => start(&mut st.child, &mut st.expiry, None),
-                k => start(&mut st.child, &mut st.expiry, Some(SECS[k])),
-            }
+            st.expiry = secs.map(|s| Instant::now() + Duration::from_secs(s));
+            st.watch.reset();
+            st.check_power();
+            st.sync();
+            st.save();
         }
         self.refresh();
     }
@@ -205,18 +410,45 @@ impl Controller {
         {
             let mut st = self.ivars().state.borrow_mut();
             let st = &mut *st;
-            stop(&mut st.child, &mut st.expiry); // hand control to the monitor
-            st.index = 0;
+            st.index = 0; // hand control to the monitor
+            st.expiry = None;
+            st.keep = false;
             st.auto = on;
+            st.watch.reset();
             if !self.ivars().window.isVisible() {
                 st.detector.reset(); // start from a fresh baseline
             }
             st.last_scan = None;
             st.working = 0;
             st.present = false;
+            st.check_power();
+            st.sync();
+            st.save();
         }
         if on {
             self.monitor(); // scan immediately so the popover shows status now
+        }
+        self.refresh();
+    }
+
+    /// Change one of the settings and apply it to a run already in progress.
+    fn set_option(&self, change: impl FnOnce(&mut prefs::Prefs)) {
+        {
+            let mut st = self.ivars().state.borrow_mut();
+            let st = &mut *st;
+            let display = st.prefs.display;
+            change(&mut st.prefs);
+            if st.prefs.display != display {
+                kill(&mut st.child); // restart with the new flags
+            }
+            st.detector.grace = st.prefs.grace;
+            if !st.prefs.notify {
+                st.watch.reset();
+            }
+            st.last_power = None;
+            st.check_power();
+            st.sync();
+            st.save();
         }
         self.refresh();
     }
@@ -264,11 +496,16 @@ impl Controller {
         st.present = !report.verdicts.is_empty();
 
         if st.auto {
-            let keep = st.detector.keep_awake();
-            if keep && st.child.is_none() {
-                start(&mut st.child, &mut st.expiry, None); // indefinite while working
-            } else if !keep && st.child.is_some() {
-                stop(&mut st.child, &mut st.expiry);
+            st.keep = st.detector.keep_awake();
+            st.sync();
+        }
+        if st.prefs.notify {
+            let sessions = report.verdicts.iter().map(|v| (v.pid, v.agent, v.working));
+            for d in st.watch.step(sessions, Instant::now()) {
+                let dir = st.tracker.cwd(d.pid).map(|p| p.to_path_buf());
+                let dir = dir.or_else(|| agents::cwds(&[d.pid]).remove(&d.pid));
+                let project = dir.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy());
+                st.jobs.extend(notify::send(&notify::done_text(&d, project.as_deref())));
             }
         }
         if watching {
@@ -305,7 +542,7 @@ impl Controller {
                     }
                 }
             }
-        } else if st.last_check.is_none_or(|t| t.elapsed().as_secs() >= update::EVERY_SECS) {
+        } else if st.prefs.updates && st.last_check.is_none_or(|t| t.elapsed().as_secs() >= update::EVERY_SECS) {
             st.last_check = Some(Instant::now());
             st.update_job = update::spawn();
         }
@@ -315,7 +552,11 @@ impl Controller {
         {
             let mut st = self.ivars().state.borrow_mut();
             let st = &mut *st;
-            stop(&mut st.child, &mut st.expiry);
+            // Quitting ends a timer for good; Auto mode and the options stay.
+            st.index = 0;
+            st.expiry = None;
+            st.save();
+            kill(&mut st.child);
         }
         NSApplication::sharedApplication(self.ivars().mtm).terminate(None);
     }
@@ -336,7 +577,9 @@ impl Controller {
                 button.setImage(Some(&img));
             }
             let title = if st.auto {
-                String::new() // bolt brightness conveys awake state in auto mode
+                // Bolt brightness conveys awake state; the number is how many
+                // agent sessions are working.
+                if st.working > 0 { format!(" {}", st.working) } else { String::new() }
             } else {
                 match (active, st.expiry) {
                     (true, Some(until)) => format!(" {}", remaining_label(until)),
@@ -348,24 +591,59 @@ impl Controller {
         }
 
         let time_str = match (active, st.expiry) {
-            (false, _) => String::new(),
-            (true, Some(until)) => remaining_label(until),
+            (_, Some(until)) => remaining_label(until),
             (true, None) => "∞".to_string(),
+            (false, None) => String::new(),
         };
+        // Where the thumb sits: on a stop, or for a custom run between two.
+        let pos = match (st.index, st.expiry) {
+            (prefs::CUSTOM, Some(until)) => {
+                slider_pos(until.saturating_duration_since(Instant::now()).as_secs())
+            }
+            (i, _) => i.min(7) as f64,
+        };
+        let hotkey_on = iv.hotkey.borrow().as_ref().is_some_and(|k| k.on());
         let n = st.working; // agent sessions currently working
         // Fallback text when nothing is working (active shows count + icon).
         let auto_text = if st.present { "idle" } else { "watching" };
         let js = format!(
             "window.redbullSet&&redbullSet({},{:?});window.redbullAuto&&redbullAuto({},{},{},{:?});\
-             window.redbullMeta&&redbullMeta({},{:?})",
-            st.index, time_str, st.auto as u8, active as u8, n, auto_text,
-            st.login as u8, st.latest.as_deref().unwrap_or("")
+             window.redbullMeta&&redbullMeta({},{:?});window.redbullOpts&&redbullOpts({},{},{},{});\
+             window.redbullMore&&redbullMore({},{},{},{:?},{})",
+            pos, time_str, st.auto as u8, active as u8, n, auto_text,
+            st.login as u8, st.latest.as_deref().unwrap_or(""),
+            st.prefs.display as u8, st.prefs.battery, prefs::BATTERY_PCT, st.low as u8,
+            st.prefs.notify as u8, st.prefs.updates as u8, hotkey_on as u8, hotkey::LABEL,
+            st.prefs.grace / 60
         );
         unsafe {
             iv.webview
                 .evaluateJavaScript_completionHandler(&ns(&js), None);
         }
     }
+}
+
+/// The hotkey was pressed (Carbon calls this on the main thread); `user` is
+/// the controller, which lives as long as the app.
+extern "C" fn hotkey_pressed(
+    _call: *mut std::ffi::c_void,
+    _event: *mut std::ffi::c_void,
+    user: *mut std::ffi::c_void,
+) -> i32 {
+    let controller = unsafe { &*(user as *const Controller) };
+    controller.toggle();
+    0
+}
+
+/// Thumb position (in slider stops) for a run with `left` seconds to go:
+/// between the two stops whose durations bracket it.
+fn slider_pos(left: u64) -> f64 {
+    for k in 1..SECS.len() {
+        if left <= SECS[k] {
+            return (k - 1) as f64 + (left - SECS[k - 1]) as f64 / (SECS[k] - SECS[k - 1]) as f64;
+        }
+    }
+    (SECS.len() - 1) as f64
 }
 
 fn ns(s: &str) -> Retained<NSString> {
@@ -389,6 +667,16 @@ fn main() {
 
     login::repair();
     let controller = build_controller(mtm);
+    {
+        // Resume what the saved settings ask for (a timer, or Auto mode).
+        let mut st = controller.ivars().state.borrow_mut();
+        st.check_power();
+        st.sync();
+    }
+    if controller.ivars().state.borrow().prefs.hotkey {
+        controller.set_hotkey(true);
+    }
+    controller.monitor();
     controller.refresh();
     // Debug builds: `REDBULL_ACTIVITY=1 cargo run` opens the activity window.
     if cfg!(debug_assertions) && std::env::var_os("REDBULL_ACTIVITY").is_some() {
@@ -474,6 +762,7 @@ fn build_controller(mtm: MainThreadMarker) -> Retained<Controller> {
         window,
         actview,
         _vc: vc,
+        hotkey: RefCell::new(None),
         mtm,
     };
     let this = Controller::alloc(mtm).set_ivars(ivars);
@@ -497,28 +786,24 @@ fn build_controller(mtm: MainThreadMarker) -> Retained<Controller> {
 
 // --- caffeinate process management -------------------------------------------
 
-fn start(child: &mut Option<Child>, expiry: &mut Option<Instant>, secs: Option<u64>) {
-    stop(child, expiry);
+/// Start caffeinate: always holds off idle sleep (-i), and display sleep
+/// too (-d) when asked. `-w` ties it to this process, so it can't outlive
+/// Redbull if the app is killed.
+fn caffeinate(display: bool) -> std::io::Result<Child> {
     let mut cmd = Command::new("caffeinate");
-    cmd.arg("-d").arg("-i");
-    if let Some(s) = secs {
-        cmd.arg("-t").arg(s.to_string());
+    cmd.arg("-i");
+    if display {
+        cmd.arg("-d");
     }
-    match cmd.spawn() {
-        Ok(c) => {
-            *child = Some(c);
-            *expiry = secs.map(|s| Instant::now() + Duration::from_secs(s));
-        }
-        Err(e) => eprintln!("redbull: failed to launch caffeinate: {e}"),
-    }
+    cmd.arg("-w").arg(std::process::id().to_string());
+    cmd.spawn()
 }
 
-fn stop(child: &mut Option<Child>, expiry: &mut Option<Instant>) {
+fn kill(child: &mut Option<Child>) {
     if let Some(mut c) = child.take() {
         let _ = c.kill();
         let _ = c.wait();
     }
-    *expiry = None;
 }
 
 // --- `redbull scan` -----------------------------------------------------------
@@ -724,8 +1009,16 @@ html,body{background:#26262b;color:#f2f2f4;font-family:-apple-system,BlinkMacSys
 .range{position:absolute;top:3px;left:-9px;width:calc(100% + 18px);height:22px;margin:0;opacity:0;cursor:pointer}
 .labels{display:flex;justify-content:space-between;margin:7px 2px 0;font-size:10px;color:#8e8e93}
 .foot{display:flex;align-items:center;justify-content:space-between;height:18px;margin-top:10px;padding-top:9px;box-sizing:content-box;border-top:1px solid rgba(255,255,255,.09);font-size:11px;color:#a9a9ad}
-.foot label{display:flex;align-items:center;gap:6px;cursor:pointer}
-.foot input{margin:0;accent-color:#E24B4A}
+.more{border:none;background:transparent;padding:0;font:inherit;color:inherit;cursor:pointer}
+.more:hover{color:#fff}
+.opts{display:none;margin-top:9px;font-size:11px;color:#a9a9ad;color-scheme:dark}
+.opts.open{display:block}
+.row{display:flex;align-items:center;justify-content:space-between;height:18px;margin-top:6px}
+.row label{display:flex;align-items:center;gap:6px;cursor:pointer}
+.row input[type=checkbox]{margin:0;accent-color:#E24B4A}
+.row select,.row input[type=time],.row button{font:inherit;color:#f2f2f4;background:#3a3a40;border:1px solid rgba(255,255,255,.16);border-radius:5px;padding:0 5px;height:18px}
+.row button{margin-left:5px;cursor:pointer}
+.row button:hover{border-color:rgba(255,255,255,.32)}
 .upd{display:none;border:none;background:transparent;padding:0;font:inherit;font-weight:600;color:#ff7a78;cursor:pointer}
 .upd:hover{color:#fff}
 </style></head><body><div class="wrap">
@@ -746,8 +1039,32 @@ html,body{background:#26262b;color:#f2f2f4;font-family:-apple-system,BlinkMacSys
 </div>
 <div class="labels" id="labels"></div>
 <div class="foot">
-<label title="Open Redbull when you log in"><input type="checkbox" id="login">Start at login</label>
+<button class="more" id="more" aria-expanded="false">Settings &#9656;</button>
 <button class="upd" id="upd" title="Open the download page" onclick="post('update')"></button>
+</div>
+<div class="opts" id="opts">
+<div class="row">
+<label title="Open Redbull when you log in"><input type="checkbox" id="login">Start at login</label>
+<label title="Keep the screen on too. Off: the Mac stays awake but the display may sleep"><input type="checkbox" id="disp">Keep display on</label>
+</div>
+<div class="row">
+<label title="On battery at or under this level, let the Mac sleep; resumes when plugged in"><input type="checkbox" id="batt"><span id="battText">Pause on low battery</span></label>
+</div>
+<div class="row">
+<label title="A notification when an agent session stops after working a minute or more (Auto mode), and after a lid-closed sleep"><input type="checkbox" id="notif">Notify when agents finish</label>
+</div>
+<div class="row">
+<label title="Once a day, ask GitHub whether a newer release exists"><input type="checkbox" id="upchk">Check for updates</label>
+<label title="Switch Redbull off and back on from anywhere"><input type="checkbox" id="hot"><span id="hotText">Hotkey</span></label>
+</div>
+<div class="row" title="Auto mode: how long to stay awake after the last agent goes idle">
+<span>After agents stop, stay awake</span>
+<select id="grace"><option value="1">1 min</option><option value="5">5 min</option><option value="15">15 min</option><option value="30">30 min</option><option value="60">1 hour</option></select>
+</div>
+<div class="row" title="Stay awake until a time of day (today, or tomorrow if it has passed)">
+<span>Stay awake until</span>
+<span><input type="time" id="until" aria-label="Stay awake until"><button id="untilSet">Set</button></span>
+</div>
 </div>
 </div><script>
 var LAB=["Off","15m","1h","2h","3h","6h","12h","∞"];
@@ -756,7 +1073,7 @@ var AGENT_ICON='<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stro
 var rng=document.getElementById('rng'),fill=document.getElementById('fill'),thumb=document.getElementById('thumb'),pill=document.getElementById('pill'),labels=document.getElementById('labels'),ticks=document.getElementById('ticks');
 LAB.forEach(function(s,i){var p=i/7*100;var t=document.createElement('div');t.className='tick';t.style.left=p+'%';ticks.appendChild(t);var l=document.createElement('span');l.textContent=s;labels.appendChild(l);});
 function post(m){try{window.webkit.messageHandlers.rb.postMessage(m);}catch(e){}}
-function paint(v,time){var p=v/7*100;fill.style.width=p+'%';thumb.style.left=p+'%';var off=(v==0);fill.style.opacity=off?0:1;if(off){pill.textContent='Off';pill.className='pill off';}else{var t=(time!=null&&time!=='')?time:LAB[v];pill.innerHTML=BOLT_ICON+' '+t;pill.className='pill';}for(var i=0;i<labels.children.length;i++){labels.children[i].style.color=(i==v)?'#fff':'#8e8e93';}}
+function paint(v,time){var p=v/7*100;if(time==null||time==='')time=LAB[Math.round(v)];fill.style.width=p+'%';thumb.style.left=p+'%';var off=(v==0);fill.style.opacity=off?0:1;if(off){pill.textContent='Off';pill.className='pill off';}else{var t=(time!=null&&time!=='')?time:LAB[v];pill.innerHTML=BOLT_ICON+' '+t;pill.className='pill';}for(var i=0;i<labels.children.length;i++){labels.children[i].style.color=(i==v)?'#fff':'#8e8e93';}}
 rng.addEventListener('input',function(){var v=+rng.value;paint(v);post('set:'+v);});
 window.redbullSet=function(v,text){rng.value=v;paint(v,text);};
 var autoBtn=document.getElementById('auto'),slider=document.querySelector('.slider');
@@ -775,5 +1092,48 @@ window.redbullMeta=function(login,latest){
   loginBox.checked=!!login;
   upd.textContent=latest?('v'+latest+' available \u2197'):'';upd.style.display=latest?'block':'none';
 };
+var disp=document.getElementById('disp'),batt=document.getElementById('batt'),battText=document.getElementById('battText');
+disp.addEventListener('change',function(){post('display:'+(disp.checked?1:0));});
+batt.addEventListener('change',function(){post('battery:'+(batt.checked?1:0));});
+var more=document.getElementById('more'),opts=document.getElementById('opts'),wrap=document.querySelector('.wrap');
+function fit(){post('h:'+Math.ceil(wrap.getBoundingClientRect().height));}
+more.addEventListener('click',function(){var open=opts.classList.toggle('open');more.innerHTML='Settings '+(open?'&#9662;':'&#9656;');more.setAttribute('aria-expanded',open);fit();});
+var notif=document.getElementById('notif'),upchk=document.getElementById('upchk'),hot=document.getElementById('hot'),hotText=document.getElementById('hotText'),grace=document.getElementById('grace'),until=document.getElementById('until');
+notif.addEventListener('change',function(){post('notify:'+(notif.checked?1:0));});
+upchk.addEventListener('change',function(){post('updates:'+(upchk.checked?1:0));});
+hot.addEventListener('change',function(){post('hotkey:'+(hot.checked?1:0));});
+grace.addEventListener('change',function(){post('grace:'+grace.value);});
+document.getElementById('untilSet').addEventListener('click',function(){
+  if(!until.value)return;var p=until.value.split(':'),n=new Date(),t=new Date(n);
+  t.setHours(+p[0],+p[1],0,0);if(t<=n)t.setDate(t.getDate()+1);
+  post('for:'+Math.round((t-n)/1000));
+});
+window.redbullMore=function(notify,updates,hotkey,hotLabel,graceMin){
+  notif.checked=!!notify;upchk.checked=!!updates;hot.checked=!!hotkey;hotText.textContent='Hotkey '+hotLabel;
+  if(document.activeElement!==grace){
+    if(!grace.querySelector('option[value="'+graceMin+'"]')){var o=document.createElement('option');o.value=graceMin;o.textContent=graceMin+' min';grace.appendChild(o);}
+    grace.value=graceMin;
+  }
+};
+window.redbullOpts=function(display,pct,defPct,low){
+  disp.checked=!!display;batt.checked=pct>0;
+  battText.textContent='Pause under '+(pct||defPct)+'% battery';
+  if(low){pill.textContent='Low battery';pill.className='pill off';}
+};
 paint(0);
 </script></body></html>"##;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn custom_run_sits_between_the_stops_that_bracket_it() {
+        assert_eq!(slider_pos(0), 0.0);
+        assert_eq!(slider_pos(15 * 60), 1.0);
+        assert_eq!(slider_pos(3600), 2.0);
+        assert_eq!(slider_pos(90 * 60), 2.5); // halfway from 1h to 2h
+        assert_eq!(slider_pos(12 * 3600), 6.0);
+        assert_eq!(slider_pos(24 * 3600), 6.0); // past the last timed stop
+    }
+}
