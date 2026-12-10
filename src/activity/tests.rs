@@ -204,7 +204,10 @@ fn pi_transcript_is_found_by_its_cwd_header() {
     write(&home.join(".omp/agent/sessions/-y/1_b.jsonl"), &format!("{{\"type\":\"session\",\"cwd\":\"/y\"}}\n{call}"));
     let mut d = Detector::new(env.clone());
     let mut t = Tracker::new();
-    let procs = table(&[(500, proc(1, 1000, "pi", "pi")), (501, proc(1, 1000, "omp", "omp"))]);
+    // Pids no real process can have (macOS stops at 99998): the tracker asks
+    // `lsof` for each session's cwd, and a real process's would not match.
+    let procs =
+        table(&[(1_000_500, proc(1, 1000, "pi", "pi")), (1_000_501, proc(1, 1000, "omp", "omp"))]);
     scan(&mut d, &mut t, &env, &procs, true);
     let got: Vec<_> = t.events().iter().map(|e| (e.agent, e.text.clone())).collect();
     assert_eq!(got.len(), 2, "{got:?}");
@@ -396,4 +399,91 @@ fn feed_is_bounded() {
     }
     assert_eq!(t.events().len(), MAX_EVENTS);
     assert_eq!(t.events()[0].at, 50);
+}
+
+// --- Gemini CLI ---------------------------------------------------------------
+// Record shapes follow gemini-cli's chatRecordingTypes.ts (MessageRecord,
+// ToolCallRecord, MetadataUpdateRecord).
+
+type Feed = (Vec<(Kind, String)>, Vec<(Access, String)>);
+
+fn gemini(lines: &[&str]) -> Feed {
+    let (mut seen, mut evs, mut files) = (HashSet::new(), Vec::new(), Vec::new());
+    for line in lines {
+        parse_gemini(&json::parse(line).unwrap(), 0, &mut seen, &mut evs, &mut files);
+    }
+    (
+        evs.into_iter().map(|(_, k, t)| (k, t)).collect(),
+        files.into_iter().map(|(_, a, p)| (a, p)).collect(),
+    )
+}
+
+const G_META: &str = r#"{"sessionId":"abc","projectHash":"f00","startTime":"2026-11-30T10:00:00.000Z","lastUpdated":"2026-11-30T10:00:00.000Z","kind":"main"}"#;
+const G_USER: &str = r#"{"id":"m1","timestamp":"2026-11-30T10:00:01.000Z","type":"user","content":[{"text":"fix the failing test"}]}"#;
+const G_REPLY: &str = r#"{"id":"m2","timestamp":"2026-11-30T10:00:05.000Z","type":"gemini","content":"Looking at the test now.","model":"gemini-3-pro","toolCalls":[{"id":"c1","name":"read_file","args":{"file_path":"src/lib.rs"},"status":"success","timestamp":"2026-11-30T10:00:06.000Z"}]}"#;
+// The same message again, once a second tool call was added to it.
+const G_REPLY_AGAIN: &str = r#"{"id":"m2","timestamp":"2026-11-30T10:00:05.000Z","type":"gemini","content":"Looking at the test now.","model":"gemini-3-pro","toolCalls":[{"id":"c1","name":"read_file","args":{"file_path":"src/lib.rs"},"status":"success","timestamp":"2026-11-30T10:00:06.000Z"},{"id":"c2","name":"run_shell_command","args":{"command":"cargo test"},"status":"success","timestamp":"2026-11-30T10:00:09.000Z"},{"id":"c3","name":"replace","args":{"file_path":"src/lib.rs","old_string":"a","new_string":"b"},"status":"success","timestamp":"2026-11-30T10:00:12.000Z"}]}"#;
+
+#[test]
+fn gemini_prompts_replies_and_tool_calls() {
+    let (evs, files) = gemini(&[G_META, G_USER, G_REPLY]);
+    assert_eq!(
+        evs,
+        [
+            (Kind::Prompt, "fix the failing test".to_string()),
+            (Kind::Reply, "Looking at the test now.".to_string()),
+            (Kind::Tool, "read_file: src/lib.rs".to_string()),
+        ]
+    );
+    assert_eq!(files, [(Access::Read, "src/lib.rs".to_string())]);
+}
+
+#[test]
+fn gemini_message_appended_again_adds_only_its_new_tool_calls() {
+    let (evs, files) = gemini(&[G_USER, G_REPLY, G_REPLY_AGAIN, G_USER]);
+    let tools: Vec<&str> =
+        evs.iter().filter(|(k, _)| *k == Kind::Tool).map(|(_, t)| t.as_str()).collect();
+    assert_eq!(tools, ["read_file: src/lib.rs", "run_shell_command: cargo test", "replace: src/lib.rs"]);
+    assert_eq!(evs.iter().filter(|(k, _)| *k == Kind::Reply).count(), 1);
+    assert_eq!(evs.iter().filter(|(k, _)| *k == Kind::Prompt).count(), 1);
+    assert_eq!(
+        files,
+        [(Access::Read, "src/lib.rs".to_string()), (Access::Write, "src/lib.rs".to_string())]
+    );
+}
+
+#[test]
+fn gemini_bookkeeping_records_are_skipped() {
+    let (evs, _) = gemini(&[
+        G_META,
+        r#"{"$set":{"summary":"Fixing a test","lastUpdated":"2026-11-30T10:01:00.000Z"}}"#,
+        r#"{"$rewindTo":"m2"}"#,
+        r#"{"$patch":{"id":"m2","toolCalls":[{"id":"c1","result":null}]}}"#,
+        r#"{"id":"m9","timestamp":"2026-11-30T10:02:00.000Z","type":"info","content":"Update available"}"#,
+        r#"{"id":"m10","timestamp":"2026-11-30T10:02:00.000Z","type":"user","content":"<session_context>…</session_context>"}"#,
+    ]);
+    assert!(evs.is_empty(), "{evs:?}");
+}
+
+#[test]
+fn gemini_session_file_is_found_by_its_project_folder() {
+    let home = tmp_home();
+    let env = env_at(&home);
+    let mine = home.join(".gemini/tmp/redbull");
+    let other = home.join(".gemini/tmp/elsewhere");
+    write(&mine.join(".project_root"), "/work/redbull\n");
+    write(&other.join(".project_root"), "/work/elsewhere");
+    write(&mine.join("chats/session-2026-11-30T10-00-abc.jsonl"), G_META);
+    write(&mine.join("chats/abc/sub.jsonl"), G_META); // a subagent's file
+    write(&other.join("chats/session-2026-11-30T10-05-def.jsonl"), G_META);
+
+    let procs = table(&[(50, proc(1, 600, "gemini", "gemini"))]);
+    let report = Detector::new(env.clone()).step_with(&procs, 0);
+    let v = &report.verdicts[0];
+    let t = Track { cwd: Some(PathBuf::from("/work/redbull")), ..Track::default() };
+    let found = locate(&env, v, &t, &HashSet::new());
+    assert_eq!(found, Some(mine.join("chats/session-2026-11-30T10-00-abc.jsonl")));
+    // Already followed by another session: nothing left in this project.
+    let claimed: HashSet<PathBuf> = found.into_iter().collect();
+    assert_eq!(locate(&env, v, &t, &claimed), None);
 }
